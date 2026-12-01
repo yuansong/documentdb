@@ -28,7 +28,7 @@
 |---|---|
 | 实例数 | **GUC** → `DOCUMENTDB_GW_INSTANCES` → 默认 1 |
 | worker 线程 | **GUC** → JSON 键 `AsyncRuntimeWorkerThreads` → `DOCUMENTDB_GW_WORKER_THREADS` → 推导（核数/2 按实例数平分，为 PG 维护进程预留） |
-| 数据池连接 | **GUC** → `DOCUMENTDB_GW_DATA_POOL_CONNECTIONS` → 推导（max_connections 公平份额，受 线程数×2 上限约束，下限 1） |
+| 数据池连接 | **GUC** → `DOCUMENTDB_GW_DATA_POOL_CONNECTIONS` → 推导（max_connections 公平份额，受 线程数×8 上限约束，下限 1） |
 | CPU 绑核 | **GUC** → `DOCUMENTDB_GW_CPU_AFFINITY` → 不绑核 |
 | 日志过滤 | **GUC** → `RUST_LOG` → 默认 `info` |
 | TLS 目录 | **GUC** → `DOCUMENTDB_TLS_STATE_DIR` → `/var/lib/documentdb-gateway/tls`（不可写时回退 XDG 用户目录、再回退临时目录） |
@@ -46,8 +46,14 @@
 |---|---|
 | worker 线程 | `cores/2 = 12`（且不超过 cores − PG 预留核） |
 | PG 预留核 | `min(12, max(1, cores/4))` = 6（含 4 维护进程 + 3 autovacuum + 5 pg_cron 上限，封顶核数 1/4） |
-| 数据池连接 | `min((max_connections − K×system_budget)/K, threads×2)` = `min(993, 24)` = **24**（max_connections=1000、K=1） |
+| 数据池连接 | `min((max_connections − K×system_budget)/K, threads×8)` = `min(993, 96)` = **96**（max_connections=1000、K=1） |
 | 实例数 | 1 |
+
+> **为什么是 threads×8 而不是 threads×2**：tokio 线程只做客户端↔backend 的字节中继，查询真正在 PG backend 进程内并行执行，因此**在途执行数由池上限决定、与线程数无关**。旧公式 threads×2 会把高并发客户端钳死在池排队上（24 vCPU 实测：池 16 → 吞吐 ~37k ops/s ≈ 池/450µs；池 ≥40 → ~90k）。线程数默认 ≈ 核数/2，threads×8 等效于每核 4 个在途 backend 的余量；max_connections 公平份额仍是硬上限。池连接按需懒开 + 空闲回收，调大上限在低负载时不会真的驻留多余 backend。
+>
+> **K 与池必须联动**：`gateway_instances=K` 时每实例份额 = `(max_connections − K×system_budget)/K`，K 越大份额越小；若 K 档位压测出现吞吐不升，先查池是否被份额钳住（日志关键字 `waiting for a backend`），再考虑显式设置 `data_pool_connections`（注意 K×池 + K×system_budget ≤ max_connections）。
+>
+> **池饱和观测**：维护任务每 30s 采样一次全池队列深度，仅当某池存在等待任务时输出一行 warn 日志（`waiting = N`），空闲时零输出。
 
 ## 4. 配置示例（postgresql.conf）
 

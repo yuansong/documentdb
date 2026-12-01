@@ -103,10 +103,20 @@ const PG_CRON_JOBS_DEFAULT: usize = 5;
 /// room for a second in-flight query even on a one-core box.
 const MIN_DATA_POOL_CONNECTIONS: usize = 2;
 
-/// Connections allowed per worker thread. A thread drives one backend at a
-/// time, so this factor exists only to cover connections parked by an open
-/// cursor or a transaction that spans several statements.
-const DATA_POOL_CONNECTIONS_PER_THREAD: usize = 2;
+/// Connections allowed per worker thread. A gateway thread only relays bytes
+/// between the client and a backend: the query itself executes inside the
+/// PostgreSQL backend process, off the runtime thread. Concurrent in-flight
+/// executions are therefore bounded by the pool, not by the thread count --
+/// pinning the pool to a small multiple of the threads serializes high
+/// client-concurrency workloads behind pool acquisition (measured on 24 vCPU:
+/// pool 16 capped throughput at ~37k ops/s with 450us/op backends, pool >= 40
+/// raised it to ~90k).
+///
+/// Worker threads default to cores/2, so this factor provisions roughly four
+/// in-flight backends per core -- enough to keep backends busy behind relay
+/// and queueing effects, while the fair share of `max_connections` below
+/// remains the real ceiling.
+const DATA_POOL_CONNECTIONS_PER_THREAD: usize = 8;
 
 /// Returns the number of usable cores, never zero.
 #[must_use]
@@ -243,11 +253,12 @@ pub fn instance_worker_threads(configured: Option<usize>) -> usize {
 /// auth/system pools, so those are reserved `instances` times, and what is
 /// left is split fairly.
 ///
-/// The share is then capped by what one instance can actually drive: with
-/// `worker_threads` in flight at most that many backends are busy, so a larger
-/// pool only parks idle backends (and each backend costs shared memory and a
-/// process slot). The cap scales with the core count because the thread count
-/// does.
+/// The share is then capped by what one instance's runtime plausibly drives:
+/// backend execution happens off the relay threads (see
+/// [`DATA_POOL_CONNECTIONS_PER_THREAD`]), so the cap is a generous multiple of
+/// the thread count rather than a strict concurrency limit. It exists to keep
+/// the per-credential pools from claiming the whole cluster when many
+/// credentials are active, not to size the useful concurrency.
 ///
 /// Returns at least one connection, and never more than the fair share.
 #[must_use]
@@ -361,10 +372,11 @@ mod tests {
     #[test]
     fn data_pool_scales_with_threads_and_shrinks_with_instances() {
         // 16 cores, 8 threads, 100-slot cluster, 7 reserved per instance.
-        assert_eq!(per_instance_data_pool_connections(100, 7, 1, 8), 16);
+        // The thread bound (8 * 8 = 64) wins over the fair share (93).
+        assert_eq!(per_instance_data_pool_connections(100, 7, 1, 8), 64);
         // Same host, two instances: the cluster budget is now shared, and both
-        // bounds apply (fair share 43, thread bound 8).
-        assert_eq!(per_instance_data_pool_connections(100, 7, 2, 4), 8);
+        // bounds apply (fair share 43, thread bound 32).
+        assert_eq!(per_instance_data_pool_connections(100, 7, 2, 4), 32);
         // Four instances on a 128-core host, 16 threads each: share 18 wins.
         assert_eq!(per_instance_data_pool_connections(100, 7, 4, 16), 18);
         // A small cluster caps the pool regardless of how many threads exist.
@@ -399,10 +411,12 @@ mod tests {
 
     #[test]
     fn data_pool_never_falls_below_the_minimum_when_capacity_allows() {
-        // 64 threads on a 300-slot cluster: the thread bound is 128, the fair
-        // share is 293, so the pool tracks the thread count, not the cluster.
-        assert_eq!(per_instance_data_pool_connections(300, 7, 1, 64), 128);
-        assert_eq!(per_instance_data_pool_connections(300, 7, 1, 1), 2);
+        // 64 threads on a 300-slot cluster: the thread bound is 512, the fair
+        // share is 293, so the pool tracks the cluster, not the threads.
+        assert_eq!(per_instance_data_pool_connections(300, 7, 1, 64), 293);
+        // A single thread still provisions for off-thread backend execution:
+        // bound 8, and the fair share does not clamp it.
+        assert_eq!(per_instance_data_pool_connections(300, 7, 1, 1), 8);
     }
 
     #[test]
@@ -418,21 +432,13 @@ mod tests {
 
         // Worker threads: GUC outranks both the setup configuration key ...
         assert_eq!(
-            per_instance_worker_threads(
-                guc_worker_threads.or(Some(4)),
-                1,
-                16
-            ),
+            per_instance_worker_threads(guc_worker_threads.or(Some(4)), 1, 16),
             7
         );
         // ... and the environment fallback (modeled as the last `.or_else`).
         let env_worker_threads = Some(5);
         assert_eq!(
-            per_instance_worker_threads(
-                None.or(env_worker_threads),
-                1,
-                16
-            ),
+            per_instance_worker_threads(None.or(env_worker_threads), 1, 16),
             5
         );
         // With no GUC and no setup key the derived default still applies.

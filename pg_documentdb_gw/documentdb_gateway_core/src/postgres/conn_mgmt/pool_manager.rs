@@ -9,6 +9,7 @@
 use std::{hash::Hash, sync::Arc};
 
 use dashmap::{mapref::entry::Entry, DashMap};
+use deadpool_postgres::Status;
 use tokio::time::{interval, Duration};
 use tokio_postgres::{
     config::SslMode,
@@ -33,6 +34,13 @@ pub const AUTHENTICATION_MAX_CONNECTIONS: usize = 5;
 
 /// How often we need to cleanup the old connection pools
 const POSTGRES_POOL_CLEANUP_INTERVAL_SEC: u64 = 300;
+
+/// How often the periodic sampler checks every pool for tasks waiting on a
+/// backend. Fires a single log line per pool per sample while the queue is
+/// non-empty, which is what "clients are serializing behind pool acquisition"
+/// looks like from the outside -- the signal that cost a full benchmark
+/// investigation to find before this existed.
+const POOL_SATURATION_SAMPLE_INTERVAL_SEC: u64 = 30;
 /// The threshold when a connection pool needs to be disposed
 const POSTGRES_POOL_DISPOSE_INTERVAL_SEC: u64 = 7200;
 
@@ -323,6 +331,39 @@ where
         pool_stats
     }
 
+    /// Non-destructive gauge snapshot of every pool this manager owns:
+    /// `(identifier, combined deadpool status)` pairs.
+    ///
+    /// Unlike [`Self::report_pool_stats`], this does not flush interval
+    /// counters, so periodic samplers can call it freely.
+    pub fn probe_pool_saturation(&self) -> Vec<(String, Status)> {
+        fn probe<K>(map: &DashMap<K, Arc<ConnectionPool>>, probes: &mut Vec<(String, Status)>)
+        where
+            K: Eq + Hash,
+        {
+            for entry in map {
+                let pool = entry.value();
+                probes.push((pool.identifier().to_owned(), pool.saturation_status()));
+            }
+        }
+
+        let mut probes = vec![
+            (
+                self.system_auth_pool.identifier().to_owned(),
+                self.system_auth_pool.saturation_status(),
+            ),
+            (
+                self.system_requests_pool.identifier().to_owned(),
+                self.system_requests_pool.saturation_status(),
+            ),
+        ];
+
+        probe(&self.user_data_pools, &mut probes);
+        probe(&self.shared_data_pools, &mut probes);
+
+        probes
+    }
+
     #[must_use]
     pub const fn query_catalog(&self) -> &QueryCatalog {
         &self.query_catalog
@@ -336,19 +377,56 @@ where
     tokio::spawn(async move {
         let mut cleanup_interval =
             interval(Duration::from_secs(POSTGRES_POOL_CLEANUP_INTERVAL_SEC));
+        let mut saturation_interval =
+            interval(Duration::from_secs(POOL_SATURATION_SAMPLE_INTERVAL_SEC));
         let max_age = Duration::from_secs(POSTGRES_POOL_DISPOSE_INTERVAL_SEC);
 
         loop {
-            cleanup_interval.tick().await;
+            tokio::select! {
+                _ = cleanup_interval.tick() => {
+                    tracing::info!(
+                        event_id = EventId::ConnectionPool.code(),
+                        "Performing the cleanup of unused pools"
+                    );
 
-            tracing::info!(
-                event_id = EventId::ConnectionPool.code(),
-                "Performing the cleanup of unused pools"
-            );
-
-            pool_manager.clean_unused_pools(max_age);
+                    pool_manager.clean_unused_pools(max_age);
+                }
+                _ = saturation_interval.tick() => {
+                    log_pool_saturation(&pool_manager);
+                }
+            }
         }
     });
+}
+
+/// Logs one warning per pool that currently has tasks waiting for a backend.
+///
+/// Runs on the periodic maintenance task (never on the request path) and is
+/// silent for healthy pools, so a busy deployment sees at most one line per
+/// pool per [`POOL_SATURATION_SAMPLE_INTERVAL_SEC`] while saturated -- and
+/// nothing at all otherwise.
+fn log_pool_saturation<T>(pool_manager: &PoolManager<T>)
+where
+    T: Send + Sync + 'static,
+{
+    for (identifier, status) in pool_manager.probe_pool_saturation() {
+        if status.waiting == 0 {
+            continue;
+        }
+
+        tracing::warn!(
+            event_id = EventId::ConnectionPool.code(),
+            pool = %identifier,
+            waiting = status.waiting,
+            size = status.size,
+            available = status.available,
+            max_size = status.max_size,
+            "Data pool has tasks waiting for a backend; clients are \
+             queueing behind pool acquisition. If this persists, raise \
+             documentdb_gateway.data_pool_connections within the \
+             max_connections budget."
+        );
+    }
 }
 
 fn get_system_connection_pool(
@@ -470,8 +548,9 @@ mod tests {
 
     /// Runtime worker threads the pool-sizing tests assume.
     const TEST_WORKER_THREADS: usize = 4;
-    /// Data-pool capacity those tests expect: `TEST_WORKER_THREADS` * 2.
-    const TEST_DATA_POOL_CONNECTIONS: usize = TEST_WORKER_THREADS * 2;
+    /// Data-pool capacity those tests expect:
+    /// `TEST_WORKER_THREADS` * [`DATA_POOL_CONNECTIONS_PER_THREAD`].
+    const TEST_DATA_POOL_CONNECTIONS: usize = TEST_WORKER_THREADS * 8;
 
     #[derive(Debug)]
     struct MaxConnectionConfig {
@@ -594,7 +673,7 @@ mod tests {
             postgres_system_user: system_user.clone(),
             postgres_data_user: system_user,
             // Pin the runtime size so the data-pool capacity derived from it is
-            // the same on every test host (4 threads -> 8 connections).
+            // the same on every test host (4 threads -> 32 connections).
             async_runtime_worker_threads: Some(TEST_WORKER_THREADS),
             ..Default::default()
         }
@@ -700,8 +779,8 @@ mod tests {
 
             let shared_pool = shared_pool_result.unwrap();
             // max_size is the combined capacity of the primary + timeout pools.
-            // The capacity is capped by what the runtime can drive (threads * 2),
-            // so a 100-slot cluster does not translate into 100 backends here.
+            // The capacity is capped by the runtime bound (threads * 8), so a
+            // 100-slot cluster does not translate into 100 backends here.
             assert_eq!(
                 TEST_DATA_POOL_CONNECTIONS * 2,
                 shared_pool.status().status().max_size,
@@ -732,7 +811,8 @@ mod tests {
 
         // Change the max connections to a value *below* the runtime cap so the
         // cluster budget is the binding constraint and the size must change.
-        // (With 4 threads the cap is 8 connections; 100 and 42 would both cap.)
+        // (With 4 threads the bound is 32 connections; 100 and 42 would both
+        // stay above it, so 6 pins the pool to the floor of 1.)
         dynamic_configuration.set_max_conn(6);
 
         let new_shared_pool = pool_manager

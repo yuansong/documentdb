@@ -502,6 +502,13 @@ impl ConnectionPool {
         )
     }
 
+    /// Returns the identifier this pool was built with (application-name
+    /// scoped pool name; for user data pools it carries the credential).
+    #[must_use]
+    pub fn identifier(&self) -> &str {
+        &self.identifier
+    }
+
     /// Returns the reporting snapshot for this logical pool and clears the
     /// interval counters used for pool metric reporting.
     pub fn report_status(&self) -> ConnectionPoolStatus {
@@ -510,6 +517,16 @@ impl ConnectionPool {
             self.combined_status(),
             self.metrics.flush(),
         )
+    }
+
+    /// Returns the current deadpool gauges of this logical pool **without**
+    /// touching the interval metric counters.
+    ///
+    /// Unlike [`Self::report_status`], this is safe to call repeatedly from
+    /// periodic samplers: it neither flushes nor disturbs the cumulative
+    /// counters that reporting paths consume.
+    pub fn saturation_status(&self) -> Status {
+        self.combined_status()
     }
 
     fn combined_status(&self) -> Status {
