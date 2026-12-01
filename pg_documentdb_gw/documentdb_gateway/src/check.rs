@@ -12,7 +12,9 @@
 )]
 
 use documentdb_gateway_core::{
-    configuration::{DocumentDBSetupConfiguration, SetupConfiguration},
+    configuration::{
+        DocumentDBSetupConfiguration, SetupConfiguration, POSTGRES_BACKEND_UDS_DIR,
+    },
     postgres::{conn_mgmt, create_query_catalog},
 };
 
@@ -31,7 +33,9 @@ pub fn run_check(setup_configuration: &DocumentDBSetupConfiguration) -> i32 {
         .build()
         .expect("Failed to create Tokio runtime");
 
-    let host = setup_configuration.postgres_host_name().to_owned();
+    // Gateway→backend connections are pinned to a Unix-domain socket; report
+    // the real endpoint rather than the (now ignored) configured host name.
+    let host = POSTGRES_BACKEND_UDS_DIR.to_owned();
     let port = setup_configuration.postgres_port();
     let database = setup_configuration.postgres_database().to_owned();
     let user = setup_configuration.postgres_data_user().to_owned();

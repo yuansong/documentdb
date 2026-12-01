@@ -50,7 +50,10 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::error::{DocumentDBError, Result};
+use crate::{
+    configuration::POSTGRES_BACKEND_UDS_DIR,
+    error::{DocumentDBError, Result},
+};
 
 /// How long to wait for the first bytes of a connection before giving up on
 /// protocol detection. A client that connects but never sends anything must
@@ -115,22 +118,18 @@ pub enum PgBackendTarget {
 }
 
 impl PgBackendTarget {
-    /// Resolves the backend address from the setup configuration's PostgreSQL
-    /// host and port.
+    /// Builds the backend target for a PostgreSQL passthrough session.
     ///
-    /// A host that looks like an absolute path is treated as the directory
-    /// holding PostgreSQL's Unix-domain socket, matching `tokio-postgres` /
-    /// libpq semantics (`host=/tmp` → `/tmp/.s.PGSQL.<port>`). Every other
-    /// value is treated as a TCP hostname/IP. This is deliberately the same
-    /// field the gateway connection pool uses, so a unified-port PG session
-    /// reaches the *same* backend the gateway itself talks to.
+    /// Every gateway→backend connection is pinned to a Unix-domain socket in
+    /// [`POSTGRES_BACKEND_UDS_DIR`]; the configured host name is deliberately
+    /// ignored so no backend traffic ever goes out over TCP. The port is still
+    /// read from the setup configuration because PostgreSQL's socket file is
+    /// named `.s.PGSQL.<port>` — this is the exact same socket the MongoDB
+    /// request-execution connection pool uses, so a unified-port PG session
+    /// reaches the identical backend the gateway itself talks to.
     #[must_use]
-    pub fn from_host_port(host: &str, port: u16) -> Self {
-        if host.starts_with('/') {
-            Self::Unix(host.trim_end_matches('/').to_owned(), port)
-        } else {
-            Self::Tcp(host.to_owned(), port)
-        }
+    pub fn uds(port: u16) -> Self {
+        Self::Unix(POSTGRES_BACKEND_UDS_DIR.to_owned(), port)
     }
 
     /// The socket path used for a Unix-domain backend. Trailing slashes on
@@ -734,18 +733,24 @@ mod tests {
     }
 
     #[test]
-    fn resolves_unix_and_tcp_backend_targets() {
+    fn backend_target_is_always_the_pinned_unix_socket() {
+        // The port is read from configuration, but the transport/directory is
+        // pinned to the gateway's UDS dir regardless of any configured host.
         assert_eq!(
-            PgBackendTarget::from_host_port("/tmp", 9712),
-            PgBackendTarget::Unix("/tmp".to_owned(), 9712)
+            PgBackendTarget::uds(9712),
+            PgBackendTarget::Unix(POSTGRES_BACKEND_UDS_DIR.to_owned(), 9712)
         );
         assert_eq!(
-            PgBackendTarget::from_host_port("127.0.0.1", 5432),
-            PgBackendTarget::Tcp("127.0.0.1".to_owned(), 5432)
+            PgBackendTarget::uds(5432),
+            PgBackendTarget::Unix(POSTGRES_BACKEND_UDS_DIR.to_owned(), 5432)
         );
         assert_eq!(
             PgBackendTarget::unix_socket_path("/tmp/", 9712),
             "/tmp/.s.PGSQL.9712"
+        );
+        assert_eq!(
+            PgBackendTarget::uds(9712).display(),
+            format!("{POSTGRES_BACKEND_UDS_DIR}/.s.PGSQL.9712")
         );
     }
 

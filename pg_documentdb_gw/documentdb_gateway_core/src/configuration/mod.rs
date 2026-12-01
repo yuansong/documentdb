@@ -29,6 +29,20 @@ pub use version::Version;
 use crate::telemetry::TelemetrySettings;
 
 pub(crate) const SOCKET_CONNECTION_IDLE_TIMEOUT_KEY: &str = "SocketConnectionIdleTimeout";
+
+/// Directory holding the backend PostgreSQL server's Unix-domain socket.
+///
+/// Every gateway→backend connection — the MongoDB request-execution
+/// connection pool *and* the native PostgreSQL passthrough — is forced onto a
+/// Unix-domain socket in this directory, regardless of the host name in the
+/// setup configuration. PostgreSQL creates its socket as
+/// `<dir>/.s.PGSQL.<port>`, so the port is still taken from the setup
+/// configuration; only the transport (and its directory) is pinned here.
+///
+/// Change this single constant if the backend listens on a different socket
+/// directory (the usual alternatives are `/var/run/postgresql` or the value of
+/// PostgreSQL's `unix_socket_directories`).
+pub const POSTGRES_BACKEND_UDS_DIR: &str = "/tmp";
 pub(crate) const SOCKET_CONNECTION_IDLE_TIMEOUT_DEFAULT_SECS: u64 = 18_000;
 pub const ENABLE_REQUEST_METRICS_KEY: &str = "enable_request_metrics";
 

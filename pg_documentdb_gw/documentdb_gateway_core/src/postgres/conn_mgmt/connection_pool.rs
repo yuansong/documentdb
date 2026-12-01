@@ -37,7 +37,7 @@ use tokio_postgres::{
 };
 
 use crate::{
-    configuration::{DynamicConfiguration, SetupConfiguration},
+    configuration::{DynamicConfiguration, SetupConfiguration, POSTGRES_BACKEND_UDS_DIR},
     error::Result,
     postgres::{
         conn_mgmt::{
@@ -73,8 +73,14 @@ fn pg_configuration(
 
     let transaction_timeout_ms = connection.transaction_timeout.as_millis().to_string();
 
+    // All gateway→backend connections are forced onto a Unix-domain socket in
+    // POSTGRES_BACKEND_UDS_DIR; the configured host name is intentionally
+    // ignored so no backend traffic ever leaves the host over TCP. The port is
+    // still taken from the setup configuration because it names the
+    // `.s.PGSQL.<port>` socket file (tokio-postgres treats a host that starts
+    // with '/' as a Unix socket directory).
     config
-        .host(setup_configuration.postgres_host_name())
+        .host(POSTGRES_BACKEND_UDS_DIR)
         .port(setup_configuration.postgres_port())
         .dbname(setup_configuration.postgres_database())
         .user(user)
@@ -765,6 +771,39 @@ mod tests {
         assert!(
             config.get_connect_timeout().is_none(),
             "an unset connect timeout must not impose one"
+        );
+    }
+
+    /// Every gateway→backend connection must be pinned to a Unix-domain
+    /// socket, independent of the configured host name. This is the pool-side
+    /// counterpart of `PgBackendTarget::uds` used by PG passthrough.
+    #[test]
+    fn test_pg_configuration_always_uses_unix_socket() {
+        let setup_config = test_setup_configuration();
+        let query_catalog = create_query_catalog();
+
+        // Even a config whose host is a plain TCP hostname must produce a
+        // Unix-socket config — the configured host is deliberately ignored.
+        let mut tcp_hosted = setup_config.clone();
+        tcp_hosted.postgres_host_name = Some("127.0.0.1".to_owned());
+
+        let config = pg_configuration(
+            &tcp_hosted,
+            &query_catalog,
+            "user",
+            None,
+            "app",
+            262_144,
+            test_connection(None),
+        );
+
+        let hosts = config.get_hosts();
+        assert_eq!(hosts.len(), 1, "exactly one backend host expected");
+        assert!(
+            matches!(hosts[0], tokio_postgres::config::Host::Unix(ref dir)
+                if dir == std::path::Path::new(POSTGRES_BACKEND_UDS_DIR)),
+            "backend connection must use the pinned Unix socket dir {POSTGRES_BACKEND_UDS_DIR}, got {:?}",
+            hosts[0]
         );
     }
 

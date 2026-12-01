@@ -172,18 +172,25 @@ where
         self.shutdown_token.clone()
     }
 
-    /// Returns the backend PostgreSQL target derived from the setup
-    /// configuration, used by PostgreSQL passthrough sessions.
+    /// Returns the backend PostgreSQL target used by PostgreSQL passthrough
+    /// sessions.
+    ///
+    /// All gateway→backend connections are forced onto a Unix-domain socket;
+    /// the configured host name is intentionally ignored. Only the port is
+    /// taken from the setup configuration (it names the `.s.PGSQL.<port>`
+    /// socket file).
     #[must_use]
     pub(super) fn pg_backend_target(&self) -> PgBackendTarget {
         let setup = self.service_context.setup_configuration();
-        PgBackendTarget::from_host_port(setup.postgres_host_name(), setup.postgres_port())
+        PgBackendTarget::uds(setup.postgres_port())
     }
 
     /// Whether native PostgreSQL clients are accepted on the unified port.
     #[must_use]
     pub(super) fn pg_protocol_enabled(&self) -> bool {
-        self.service_context.setup_configuration().enable_pg_protocol()
+        self.service_context
+            .setup_configuration()
+            .enable_pg_protocol()
     }
 }
 
