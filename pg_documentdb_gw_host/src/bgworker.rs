@@ -234,6 +234,11 @@ pub extern "C-unwind" fn documentdb_gw_worker_main(arg: pg_sys::Datum) {
     // touch GUC FFI.
     let log_filter = gucs::log_filter().or_else(|| std::env::var("RUST_LOG").ok());
 
+    // Unified-port PostgreSQL passthrough switch (`documentdb_gateway.enable_pg_protocol`).
+    // Resolved on the PG thread and passed down as a plain value; `None` keeps
+    // the setup-configuration key / its default (true).
+    let enable_pg_protocol = gucs::enable_pg_protocol();
+
     let shutdown_token = SHUTDOWN_CONTROLLER.token();
     let worker_name = BackgroundWorker::get_name();
 
@@ -293,6 +298,7 @@ pub extern "C-unwind" fn documentdb_gw_worker_main(arg: pg_sys::Datum) {
             instance_index,
             log_filter,
             cpu_affinity_raw,
+            enable_pg_protocol,
         )
         .await
         {
@@ -318,6 +324,7 @@ async fn run_docdb_gateway(
     instance_index: usize,
     log_filter: Option<String>,
     cpu_affinity_raw: Option<String>,
+    enable_pg_protocol: Option<bool>,
 ) -> Result<()> {
     let cfg_file = std::path::PathBuf::from(setup_configuration_file);
 
@@ -325,6 +332,11 @@ async fn run_docdb_gateway(
 
     let mut setup_configuration =
         DocumentDBSetupConfiguration::new(&cfg_file).expect("Failed to load configuration.");
+
+    // GUC overrides the setup configuration key for the unified-port PG switch.
+    if let Some(enabled) = enable_pg_protocol {
+        setup_configuration.enable_pg_protocol = Some(enabled);
+    }
 
     // Multi-instance mode: every instance must set SO_REUSEPORT on its
     // listeners so all of them can bind the same gateway port. The kernel
@@ -496,6 +508,7 @@ fn log_performance_parameters(
         gateway_thread_budget = capacity::default_total_worker_threads(cores),
         listen_port = setup_configuration.gateway_listen_port(),
         reuse_port = setup_configuration.gateway_reuse_port(),
+        enable_pg_protocol = setup_configuration.enable_pg_protocol(),
         v2_runtime = setup_configuration.enable_v2_runtime(),
         enforce_tls = setup_configuration.enforce_tls(),
         stream_read_buffer_bytes = setup_configuration.stream_read_buffer_size(),

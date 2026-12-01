@@ -139,6 +139,15 @@ pub trait SetupConfiguration: DynClone + Send + Sync + Debug {
         false
     }
 
+    /// Returns whether the unified listening port also accepts native
+    /// PostgreSQL wire-protocol clients and relays them to the backend
+    /// PostgreSQL server. Defaults to `true` so the unified-port behaviour is
+    /// available out of the box; set to `false` to keep the port MongoDB-only.
+    /// MongoDB traffic is unaffected either way.
+    fn enable_pg_protocol(&self) -> bool {
+        true
+    }
+
     /// Returns the file permissions for Unix socket files (octal format).
     /// Defaults to 0o660 (owner+group read/write) if not specified.
     fn unix_socket_file_permissions(&self) -> u32;

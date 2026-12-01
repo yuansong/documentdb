@@ -76,6 +76,10 @@ pub struct DocumentDBSetupConfiguration {
     // the kernel load-balances new connections across them by connection
     // 4-tuple hash. Only meaningful on Linux.
     pub gateway_reuse_port: Option<bool>,
+    // Accept native PostgreSQL wire-protocol clients on the unified gateway
+    // port and relay them to the backend PostgreSQL server. Defaults to true
+    // when unset; MongoDB clients are unaffected either way.
+    pub enable_pg_protocol: Option<bool>,
 
     // Postgres configuration
     #[serde(default = "default_user")]
@@ -189,6 +193,7 @@ impl std::fmt::Debug for DocumentDBSetupConfiguration {
             .field("stream_read_buffer_size", &self.stream_read_buffer_size)
             .field("stream_write_buffer_size", &self.stream_write_buffer_size)
             .field("gateway_reuse_port", &self.gateway_reuse_port)
+            .field("enable_pg_protocol", &self.enable_pg_protocol)
             .field("unix_socket_path", &self.unix_socket_path)
             .field(
                 "unix_socket_file_permissions",
@@ -967,6 +972,10 @@ impl SetupConfiguration for DocumentDBSetupConfiguration {
 
     fn gateway_reuse_port(&self) -> bool {
         self.gateway_reuse_port.unwrap_or(false)
+    }
+
+    fn enable_pg_protocol(&self) -> bool {
+        self.enable_pg_protocol.unwrap_or(true)
     }
 
     #[expect(clippy::unwrap_used, reason = "validated octal string")]

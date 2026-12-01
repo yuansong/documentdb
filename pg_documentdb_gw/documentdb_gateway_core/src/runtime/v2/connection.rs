@@ -33,7 +33,7 @@ use crate::{
         handler::GatewayRuntimeHandler,
         protocol::{gateway_max_frame_len, GatewayWireProtocol},
     },
-    service::RequestRouter,
+    service::{PgBackendTarget, RequestRouter},
     telemetry::TelemetryProvider,
 };
 
@@ -46,6 +46,9 @@ pub(super) struct GatewayRuntime<T, R> {
     telemetry: NacelleTelemetry,
     runtime_state: NacelleRuntimeState,
     service_context: ServiceContext,
+    /// Shared shutdown signal, also handed to PostgreSQL passthrough sessions
+    /// so they unwind promptly when the gateway is stopping.
+    shutdown_token: CancellationToken,
 }
 
 impl<T, R> Clone for GatewayRuntime<T, R> {
@@ -57,6 +60,7 @@ impl<T, R> Clone for GatewayRuntime<T, R> {
             telemetry: self.telemetry.clone(),
             runtime_state: self.runtime_state.clone(),
             service_context: self.service_context.clone(),
+            shutdown_token: self.shutdown_token.clone(),
         }
     }
 }
@@ -82,7 +86,7 @@ where
             protocol: Arc::new(GatewayWireProtocol::new(
                 service_context.clone(),
                 telemetry_provider,
-                shutdown_token,
+                shutdown_token.clone(),
                 config.response_buffer_capacity,
             )),
             handler: Arc::new(GatewayRuntimeHandler::new(request_router)),
@@ -90,6 +94,7 @@ where
             telemetry,
             runtime_state,
             service_context,
+            shutdown_token: shutdown_token.clone(),
         }
     }
 
@@ -159,6 +164,26 @@ where
     #[must_use]
     pub(super) const fn service_context(&self) -> &ServiceContext {
         &self.service_context
+    }
+
+    /// Returns the shared shutdown signal for passthrough sessions.
+    #[must_use]
+    pub(super) fn shutdown_token(&self) -> CancellationToken {
+        self.shutdown_token.clone()
+    }
+
+    /// Returns the backend PostgreSQL target derived from the setup
+    /// configuration, used by PostgreSQL passthrough sessions.
+    #[must_use]
+    pub(super) fn pg_backend_target(&self) -> PgBackendTarget {
+        let setup = self.service_context.setup_configuration();
+        PgBackendTarget::from_host_port(setup.postgres_host_name(), setup.postgres_port())
+    }
+
+    /// Whether native PostgreSQL clients are accepted on the unified port.
+    #[must_use]
+    pub(super) fn pg_protocol_enabled(&self) -> bool {
+        self.service_context.setup_configuration().enable_pg_protocol()
     }
 }
 

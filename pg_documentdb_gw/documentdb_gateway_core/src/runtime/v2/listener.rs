@@ -27,7 +27,10 @@ use crate::{
     error::{DocumentDBError, Result},
     postgres::PgDataClient,
     runtime::v2::{connection::GatewayRuntime, wire},
-    service::{create_tcp_listeners, ListenerConfig, RequestRouter, TlsProvider},
+    service::{
+        create_tcp_listeners, detect_frontend_protocol, passthrough_postgres, FrontendProtocol,
+        ListenerConfig, RequestRouter, TlsProvider,
+    },
     telemetry::{record_startup_metrics, TelemetryProvider},
     time::STARTUP_INSTANT,
 };
@@ -119,6 +122,28 @@ where
     let connection_id = Uuid::new_v4();
     let connection_activity_id = connection_id.to_string();
     apply_tcp_options(&tcp_stream)?;
+
+    // Unified-port front-end discrimination. Peek the first bytes (without
+    // consuming them) and relay native PostgreSQL clients straight to the
+    // backend server. This runs *before* TLS detection and before any MongoDB
+    // processing: PG clients may open with a plaintext SSLRequest that the
+    // backend PostgreSQL answers, so the gateway must not terminate TLS for
+    // them. MongoDB traffic falls through to the original path unchanged.
+    // `_connection_permit` stays alive until this function returns, so a PG
+    // session consumes the same admission slot a MongoDB session would.
+    if runtime.pg_protocol_enabled()
+        && detect_frontend_protocol(&tcp_stream, connection_id).await?
+            == FrontendProtocol::PostgreSql
+    {
+        return passthrough_postgres(
+            tcp_stream,
+            &runtime.pg_backend_target(),
+            connection_id,
+            runtime.shutdown_token(),
+        )
+        .await;
+    }
+
     let local_address = tcp_stream.local_addr().ok();
     let use_tls = runtime
         .service_context()

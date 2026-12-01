@@ -44,6 +44,13 @@ pub static PG_DOCUMENTDB_LOG_FILTER: GucSetting<Option<CString>> =
 pub static PG_DOCUMENTDB_TLS_STATE_DIR: GucSetting<Option<CString>> =
     GucSetting::<Option<CString>>::new(None);
 
+/// Whether the unified gateway port also accepts native PostgreSQL wire
+/// protocol clients. Tri-state: `-1` (default) means "not configured" and
+/// falls back to the `EnablePgProtocol` setup-configuration key (itself
+/// defaulting to `true`); `0` disables PG passthrough (MongoDB-only port);
+/// `1` enables it. Postmaster context, snapshotted at worker start.
+pub static PG_DOCUMENTDB_ENABLE_PG_PROTOCOL: GucSetting<i32> = GucSetting::<i32>::new(-1);
+
 pub fn init() {
     GucRegistry::define_string_guc(
         c"documentdb_gateway.database",
@@ -135,6 +142,18 @@ pub fn init() {
         GucContext::Postmaster,
         GucFlags::SUPERUSER_ONLY,
     );
+    GucRegistry::define_int_guc(
+        c"documentdb_gateway.enable_pg_protocol",
+        c"Accept native PostgreSQL clients on the unified gateway port",
+        c"-1 (default) uses the EnablePgProtocol setup-configuration key (itself \
+          defaulting to on); 0 makes the port MongoDB-only; 1 enables PostgreSQL \
+          passthrough to the backend server. Requires a restart.",
+        &PG_DOCUMENTDB_ENABLE_PG_PROTOCOL,
+        -1,
+        1,
+        GucContext::Postmaster,
+        GucFlags::SUPERUSER_ONLY,
+    );
 }
 
 /// Positive `int` GUC values act as an override; the `0` default and any
@@ -188,4 +207,16 @@ pub fn log_filter() -> Option<String> {
 #[must_use]
 pub fn tls_state_dir() -> Option<String> {
     string_guc_override(&PG_DOCUMENTDB_TLS_STATE_DIR)
+}
+
+/// `documentdb_gateway.enable_pg_protocol` as a tri-state override.
+/// `Some(true)` = enable, `Some(false)` = disable, `None` = not configured
+/// (fall back to the setup configuration key).
+#[must_use]
+pub fn enable_pg_protocol() -> Option<bool> {
+    match PG_DOCUMENTDB_ENABLE_PG_PROTOCOL.get() {
+        1 => Some(true),
+        0 => Some(false),
+        _ => None,
+    }
 }
