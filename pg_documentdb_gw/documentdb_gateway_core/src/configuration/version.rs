@@ -101,6 +101,32 @@ mod tests {
         }
     }
 
+    /// MongoDB drivers in `loadBalanced=true` mode require a server version of
+    /// at least 5.0 (wire protocol 13). The gateway advertises
+    /// `maxWireVersion` from this enum, so guard that versions at/above 5.0
+    /// clear the threshold while 4.2 is correctly below it. This is the wire
+    /// counterpart of the `serviceId` field added to the hello response.
+    #[test]
+    fn load_balanced_min_wire_version_threshold() {
+        const LOAD_BALANCED_MIN_WIRE_VERSION: i32 = 13;
+
+        let below = Version::parse("4.2").expect("4.2 should parse");
+        assert!(
+            below.max_wire_protocol() < LOAD_BALANCED_MIN_WIRE_VERSION,
+            "4.2 (wire {}) must be below the loadBalanced minimum",
+            below.max_wire_protocol()
+        );
+
+        for input in ["5.0", "6.0", "7.0", "8.0"] {
+            let version = Version::parse(input).expect("supported version should parse");
+            assert!(
+                version.max_wire_protocol() >= LOAD_BALANCED_MIN_WIRE_VERSION,
+                "{input} (wire {}) must meet the loadBalanced minimum",
+                version.max_wire_protocol()
+            );
+        }
+    }
+
     #[test]
     fn unsupported_versions_do_not_parse() {
         for version in ["", "4", "4.0", "4.2.0", "9.0"] {

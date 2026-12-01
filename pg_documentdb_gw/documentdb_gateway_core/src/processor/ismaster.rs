@@ -62,9 +62,17 @@ pub fn process(
         connection_context.client_information = Some(client.to_raw_document_buf());
     }
 
+    // MongoDB drivers configured with `loadBalanced=true` require a top-level
+    // `serviceId` ObjectId in the hello response; without it the driver throws
+    // "server does not support this mode" and refuses to connect. The value is
+    // the process-local stable id from ServiceContext (one per gateway
+    // instance), which lets the driver pin cursors/transactions to the single
+    // connection that SO_REUSEPORT has pinned to this instance.
+    let service_id = connection_context.service_context.service_id();
     let mut response_doc = rawdoc! {
         writeable_primary_field: true,
         "msg": "isdbgrid",
+        "serviceId": service_id,
         "maxBsonObjectSize": MAX_BSON_OBJECT_SIZE,
         "maxMessageSizeBytes": MAX_MESSAGE_SIZE_BYTES,
         "maxWriteBatchSize": dynamic_configuration.max_write_batch_size(),
@@ -199,6 +207,172 @@ mod tests {
                 Bson::String("SCRAM-SHA-256".to_owned()),
                 Bson::String("TEST".to_owned()),
             ]
+        );
+    }
+
+    /// `loadBalanced=true` drivers reject a hello response that lacks a
+    /// top-level `serviceId` ObjectId, so assert the field is present, typed
+    /// and stable for the lifetime of the process.
+    #[tokio::test]
+    async fn hello_advertises_stable_service_id_for_load_balanced_drivers() {
+        let dynamic_configuration: Arc<dyn DynamicConfiguration> =
+            Arc::new(TestDynamicConfiguration::default());
+
+        // Two independent contexts (as two concurrent sessions would get)
+        // must observe the same process-local serviceId.
+        let mut first_context = test_connection_context_with_authentication_manager(
+            false,
+            Arc::clone(&dynamic_configuration),
+            None,
+            AuthenticationManager::new(),
+        )
+        .await;
+        let mut second_context = test_connection_context_with_authentication_manager(
+            false,
+            Arc::clone(&dynamic_configuration),
+            None,
+            AuthenticationManager::new(),
+        )
+        .await;
+
+        assert_eq!(
+            first_context.service_context.service_id(),
+            second_context.service_context.service_id(),
+            "serviceId must be stable across sessions within one process"
+        );
+
+        let document = doc! { "hello": 1_i32, "$db": "admin" };
+        let request = Request::RawBuf(RequestType::Hello, build_raw_document(&document));
+        let request_info = request
+            .extract_common()
+            .expect("hello request should have valid common fields");
+        let wire_request = WireRequest::from_request_and_info(&request, request_info);
+        let request_tracker = RequestTracker::new();
+        let request_context =
+            RequestContext::new("activity-hello", &wire_request, &request_tracker);
+
+        let expected = first_context.service_context.service_id();
+        for context in [&mut first_context, &mut second_context] {
+            let response = process(
+                &request_context,
+                "isWritablePrimary",
+                context,
+                &dynamic_configuration,
+            )
+            .expect("hello should succeed")
+            .as_json()
+            .expect("hello response should be valid BSON");
+
+            let advertised = response
+                .get("serviceId")
+                .expect("hello must advertise serviceId for loadBalanced drivers");
+            match advertised {
+                Bson::ObjectId(id) => {
+                    assert_eq!(*id, expected, "serviceId must equal the process service id");
+                    assert_ne!(
+                        id.bytes(),
+                        [0_u8; 12],
+                        "serviceId must not be the all-zero ObjectId"
+                    );
+                }
+                other => panic!("serviceId must be a BSON ObjectId, got {other:?}"),
+            }
+        }
+    }
+
+    /// Both `hello` and the legacy `isMaster` entry points route through
+    /// `process` with a different `writeable_primary_field`. The serviceId must
+    /// be present for either command name, otherwise older drivers (which
+    /// still send `isMaster` during handshake) fail to enter load-balanced mode.
+    #[tokio::test]
+    async fn ismaster_alias_also_advertises_service_id() {
+        let dynamic_configuration: Arc<dyn DynamicConfiguration> =
+            Arc::new(TestDynamicConfiguration::default());
+        let mut context = test_connection_context_with_authentication_manager(
+            false,
+            Arc::clone(&dynamic_configuration),
+            None,
+            AuthenticationManager::new(),
+        )
+        .await;
+        let expected = context.service_context.service_id();
+
+        let document = doc! { "isMaster": 1_i32, "$db": "admin" };
+        let request = Request::RawBuf(RequestType::IsMaster, build_raw_document(&document));
+        let request_info = request
+            .extract_common()
+            .expect("isMaster request should have valid common fields");
+        let wire_request = WireRequest::from_request_and_info(&request, request_info);
+        let request_tracker = RequestTracker::new();
+        let request_context =
+            RequestContext::new("activity-ismaster", &wire_request, &request_tracker);
+
+        let response = process(
+            &request_context,
+            "ismaster",
+            &mut context,
+            &dynamic_configuration,
+        )
+        .expect("isMaster should succeed")
+        .as_json()
+        .expect("isMaster response should be valid BSON");
+
+        assert_eq!(
+            response
+                .get("serviceId")
+                .expect("isMaster must advertise serviceId"),
+            &Bson::ObjectId(expected),
+            "isMaster serviceId must equal the process service id"
+        );
+    }
+
+    /// The serviceId is backed by a process-local `OnceLock`, so repeated
+    /// requests on the same session must observe an identical value — a
+    /// changing serviceId would force drivers to clear their connection pool
+    /// on every handshake.
+    #[tokio::test]
+    async fn service_id_stable_across_repeated_requests() {
+        let dynamic_configuration: Arc<dyn DynamicConfiguration> =
+            Arc::new(TestDynamicConfiguration::default());
+        let mut context = test_connection_context_with_authentication_manager(
+            false,
+            Arc::clone(&dynamic_configuration),
+            None,
+            AuthenticationManager::new(),
+        )
+        .await;
+
+        let document = doc! { "hello": 1_i32, "$db": "admin" };
+        let request = Request::RawBuf(RequestType::Hello, build_raw_document(&document));
+        let request_info = request
+            .extract_common()
+            .expect("hello request should have valid common fields");
+        let wire_request = WireRequest::from_request_and_info(&request, request_info);
+        let request_tracker = RequestTracker::new();
+        let request_context =
+            RequestContext::new("activity-hello", &wire_request, &request_tracker);
+
+        let mut observed = Vec::new();
+        for _ in 0..3 {
+            let response = process(
+                &request_context,
+                "isWritablePrimary",
+                &mut context,
+                &dynamic_configuration,
+            )
+            .expect("hello should succeed")
+            .as_json()
+            .expect("hello response should be valid BSON");
+            observed.push(
+                response
+                    .get("serviceId")
+                    .expect("hello must advertise serviceId")
+                    .clone(),
+            );
+        }
+        assert!(
+            observed.windows(2).all(|w| w[0] == w[1]),
+            "serviceId must be identical across repeated requests, got {observed:?}"
         );
     }
 }

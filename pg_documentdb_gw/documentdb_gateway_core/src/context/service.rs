@@ -6,7 +6,12 @@
  *-------------------------------------------------------------------------
  */
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
+
+use bson::oid::ObjectId;
 
 use crate::{
     auth::AuthenticationManager,
@@ -16,12 +21,25 @@ use crate::{
     service::TlsProvider,
 };
 
+/// The `serviceId` advertised in hello responses for MongoDB drivers running
+/// in `loadBalanced=true` mode. The driver spec requires every service behind
+/// a load balancer to return a top-level BSON ObjectId that does not change
+/// while the service is running, and uses it to pin cursors/transactions to a
+/// single connection (and to scope pool clears).
+///
+/// Each gateway instance is a separate OS process (one PostgreSQL bgworker
+/// per instance), so a process-local `OnceLock` gives every instance a
+/// distinct, stable id with zero per-request cost — exactly the semantics the
+/// spec expects from a set of mongos services behind one load balancer.
+static SERVICE_ID: OnceLock<ObjectId> = OnceLock::new();
+
 #[derive(Debug)]
 pub struct ServiceContextInner {
     pub setup_configuration: Box<dyn SetupConfiguration>,
     pub dynamic_configuration: Arc<dyn DynamicConfiguration>,
     pub connection_pool_manager: Arc<PoolManager>,
     pub tls_provider: TlsProvider,
+    service_id: ObjectId,
     request_metrics_enabled: bool,
     session_manager: SessionManager,
     authentication_manager: AuthenticationManager,
@@ -68,6 +86,7 @@ impl ServiceContext {
             dynamic_configuration,
             connection_pool_manager,
             tls_provider,
+            service_id: *SERVICE_ID.get_or_init(ObjectId::new),
             request_metrics_enabled,
             session_manager,
             authentication_manager,
@@ -123,5 +142,13 @@ impl ServiceContext {
     #[must_use]
     pub fn authentication_manager(&self) -> &AuthenticationManager {
         &self.0.authentication_manager
+    }
+
+    /// The stable per-process `serviceId` advertised in hello responses so
+    /// MongoDB drivers in `loadBalanced=true` mode can pin cursors and
+    /// transactions to a single connection.
+    #[must_use]
+    pub fn service_id(&self) -> ObjectId {
+        self.0.service_id
     }
 }
