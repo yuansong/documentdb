@@ -108,12 +108,15 @@ fn openssl_tls_meta(ssl: &openssl::ssl::SslRef) -> NacelleConnectionTlsMeta {
     metadata
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "protocol detection, admission and TLS/PG/MongoDB dispatch live in one connection handler"
+)]
 async fn serve_tcp_connection<T, R>(
     runtime: GatewayRuntime<T, R>,
     tcp_stream: TcpStream,
     peer_address: std::net::SocketAddr,
     listener: &'static str,
-    _connection_permit: TrackedPermit,
 ) -> Result<()>
 where
     T: PgDataClient + 'static,
@@ -129,17 +132,59 @@ where
     // processing: PG clients may open with a plaintext SSLRequest that the
     // backend PostgreSQL answers, so the gateway must not terminate TLS for
     // them. MongoDB traffic falls through to the original path unchanged.
-    // `_connection_permit` stays alive until this function returns, so a PG
-    // session consumes the same admission slot a MongoDB session would.
-    if runtime.pg_protocol_enabled()
-        && detect_frontend_protocol(&tcp_stream, connection_id).await?
-            == FrontendProtocol::PostgreSql
-    {
+    //
+    // A detection failure (peer closed before sending a header, or a stalled
+    // client that hit the peek deadline) is *not* a gateway fault — port
+    // scanners and health checks do exactly this. Log at debug and drop the
+    // connection without acquiring an admission permit.
+    let is_postgres = if runtime.pg_protocol_enabled() {
+        match detect_frontend_protocol(&tcp_stream, connection_id).await {
+            Ok(protocol) => protocol == FrontendProtocol::PostgreSql,
+            Err(error) => {
+                tracing::debug!(
+                    activity_id = connection_activity_id.as_str(),
+                    "Dropping connection before admission: protocol detection failed: {error:?}"
+                );
+                return Ok(());
+            }
+        }
+    } else {
+        false
+    };
+
+    // Admission happens only after a front-end has proven it is a real
+    // session by sending a complete first header. A half-open connection can
+    // no longer occupy a permit slot while waiting on the detection deadline.
+    let permit = match runtime.acquire_connection(Some(peer_address.ip())) {
+        Ok(permit) => permit,
+        Err(error) => {
+            runtime.record_connection_rejection("tcp", &error);
+            return Ok(());
+        }
+    };
+    // Held for the whole session so a PG passthrough consumes the same
+    // admission slot a MongoDB session would.
+    let _connection_permit = permit;
+
+    if is_postgres {
+        let idle_secs = runtime
+            .service_context()
+            .dynamic_configuration()
+            .socket_connection_idle_timeout_sec();
+        let idle_timeout = if idle_secs == 0 {
+            // The dynamic config uses 0 to mean "no idle limit". passthrough
+            // interprets ZERO as its own conservative fallback (30 min), which
+            // keeps a long-lived psql session from being reaped instantly.
+            Duration::from_secs(0)
+        } else {
+            Duration::from_secs(idle_secs)
+        };
         return passthrough_postgres(
             tcp_stream,
             &runtime.pg_backend_target(),
             connection_id,
             runtime.shutdown_token(),
+            idle_timeout,
         )
         .await;
     }
@@ -285,18 +330,15 @@ fn spawn_tcp_connection<T, R>(
     T: PgDataClient + 'static,
     R: RequestRouter<T> + Send + 'static,
 {
-    match runtime.acquire_connection(Some(peer.ip())) {
-        Ok(permit) => {
-            tasks.spawn(serve_tcp_connection(
-                runtime.clone(),
-                stream,
-                peer,
-                listener,
-                permit,
-            ));
-        }
-        Err(error) => runtime.record_connection_rejection("tcp", &error),
-    }
+    // No admission permit here: protocol detection (which may wait up to the
+    // peek deadline on a half-open peer) runs first inside the task, and the
+    // permit is acquired only once a complete front-end header arrives.
+    tasks.spawn(serve_tcp_connection(
+        runtime.clone(),
+        stream,
+        peer,
+        listener,
+    ));
 }
 
 fn log_connection_result(result: std::result::Result<Result<()>, tokio::task::JoinError>) {
