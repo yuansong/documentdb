@@ -951,7 +951,11 @@ impl SetupConfiguration for DocumentDBSetupConfiguration {
     }
 
     fn stream_read_buffer_size(&self) -> usize {
-        self.stream_read_buffer_size.unwrap_or(8 * 1024)
+        // 64 KiB default: one read syscall covers header + typical request
+        // bodies (and cursor batches up to the default first page), instead of
+        // splitting into header/body reads at 8 KiB. Per-connection memory at
+        // the 384-connection pool is ~24 MiB at most.
+        self.stream_read_buffer_size.unwrap_or(64 * 1024)
     }
 
     fn stream_write_buffer_size(&self) -> usize {

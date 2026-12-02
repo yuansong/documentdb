@@ -58,6 +58,10 @@ pub enum RequestIntervalKind {
 
 #[derive(Debug)]
 pub struct RequestTracker {
+    /// Unix-epoch nanoseconds when this tracker was created, the anchor for
+    /// the whole-request wall time reported by [`Self::total_elapsed_time_us`].
+    started_unix_ns: AtomicU64,
+
     pub request_interval_metrics_array: [AtomicU64; RequestIntervalKind::MaxUnused as usize],
 
     /// Backend cursor id opened, continued, or targeted by this request, when the
@@ -81,10 +85,22 @@ impl RequestTracker {
     #[must_use]
     pub fn new() -> Self {
         Self {
+            started_unix_ns: AtomicU64::new(crate::telemetry::unix_time_nanos()),
             request_interval_metrics_array: std::array::from_fn(|_| AtomicU64::new(0)),
             cursor_id: AtomicI64::new(0),
             reissued_elsewhere: AtomicBool::new(false),
         }
+    }
+
+    /// Wall-clock microseconds since tracker creation to now.
+    ///
+    /// Unlike the interval array (which only sums recorded phases and misses
+    /// the scheduling gaps between them), this is the true in-gateway elapsed
+    /// time of the request as observed from its first handler touch.
+    #[must_use]
+    pub fn total_elapsed_time_us(&self) -> u64 {
+        let started = self.started_unix_ns.load(Ordering::Relaxed);
+        crate::telemetry::unix_time_nanos().saturating_sub(started) / 1_000
     }
 
     #[expect(clippy::cast_possible_truncation, reason = "nanoseconds fit in u64")]

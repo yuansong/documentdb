@@ -51,6 +51,13 @@ pub static PG_DOCUMENTDB_TLS_STATE_DIR: GucSetting<Option<CString>> =
 /// `1` enables it. Postmaster context, snapshotted at worker start.
 pub static PG_DOCUMENTDB_ENABLE_PG_PROTOCOL: GucSetting<i32> = GucSetting::<i32>::new(-1);
 
+/// Per-request segment-timing probe sampling denominator. `0` (default)
+/// disables the probe (no telemetry provider, zero overhead); `N >= 1`
+/// samples one in N completed requests and prints a 30-second histogram
+/// summary line (`REQ-PROBE ...`). Postmaster context, snapshotted at start.
+pub static PG_DOCUMENTDB_REQUEST_PROBE_SAMPLE_EVERY: GucSetting<i32> =
+    GucSetting::<i32>::new(0);
+
 pub fn init() {
     GucRegistry::define_string_guc(
         c"documentdb_gateway.database",
@@ -154,6 +161,20 @@ pub fn init() {
         GucContext::Postmaster,
         GucFlags::SUPERUSER_ONLY,
     );
+    GucRegistry::define_int_guc(
+        c"documentdb_gateway.request_probe_sample_every",
+        c"Sample one in N requests for segment-timing histograms (0 = off)",
+        c"0 (default) disables the request probe entirely. N >= 1 samples one in N \
+          completed requests and logs a `REQ-PROBE` summary every 30 seconds with \
+          read/parse/open_backend/pg_exec/txn/write percentiles. Small N costs a \
+          handful of atomic adds per request; 100 is a good benchmarking value. \
+          Requires a restart.",
+        &PG_DOCUMENTDB_REQUEST_PROBE_SAMPLE_EVERY,
+        0,
+        i32::MAX,
+        GucContext::Postmaster,
+        GucFlags::SUPERUSER_ONLY,
+    );
 }
 
 /// Positive `int` GUC values act as an override; the `0` default and any
@@ -219,4 +240,11 @@ pub fn enable_pg_protocol() -> Option<bool> {
         0 => Some(false),
         _ => None,
     }
+}
+
+/// `documentdb_gateway.request_probe_sample_every`, if explicitly configured.
+/// `None` means the probe is disabled (the default).
+#[must_use]
+pub fn request_probe_sample_every() -> Option<usize> {
+    int_guc_override(&PG_DOCUMENTDB_REQUEST_PROBE_SAMPLE_EVERY)
 }

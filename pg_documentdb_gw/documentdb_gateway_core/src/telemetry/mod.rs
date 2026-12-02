@@ -11,6 +11,7 @@
  */
 
 mod log_request_fail;
+mod sampling_probe;
 mod telemetry_provider;
 
 pub mod client_info;
@@ -24,6 +25,8 @@ pub mod utils;
 // Re-export commonly used types
 pub use config::TelemetrySettings;
 pub use log_request_fail::log_request_failure;
+pub use sampling_probe::SamplingProbeProvider;
+pub(crate) use sampling_probe::unix_time_nanos;
 pub use metrics::{
     describe_metrics, record_authentication_attempt, record_gateway_metrics,
     record_startup_metrics, AuthenticationOutcome,

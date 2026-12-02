@@ -41,8 +41,73 @@ const TLS_PEEK_TIMEOUT_SECS: u64 = 5;
 const TLS_HANDSHAKE_TIMEOUT_SECS: u64 = 10;
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Adaptive busy-poll window for reads (µs), **opt-in** via the
+/// `DOCUMENTDB_GW_TCP_BUSY_POLL_US` environment variable. With
+/// `net.core.busy_read > 0` and CAP_NET_ADMIN, socket reads spin for this
+/// window before sleeping. Measured on a 24-core VM: engaging it by default
+/// cost ~17% throughput at C=240 (12 workers spin while 240 sockets contend),
+/// so it stays off unless explicitly enabled.
+const BUSY_POLL_READ_US_DEFAULT: i32 = 0;
+
+/// Resolved once: the busy-poll window requested via env, 0 = disabled.
+static BUSY_POLL_READ_US: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+
+fn busy_poll_read_us() -> i32 {
+    *BUSY_POLL_READ_US.get_or_init(|| {
+        std::env::var("DOCUMENTDB_GW_TCP_BUSY_POLL_US")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<i32>().ok())
+            .filter(|value| *value > 0)
+            .unwrap_or(BUSY_POLL_READ_US_DEFAULT)
+    })
+}
+
+/// Logged once: whether SO_BUSY_POLL engaged on the first accepted socket.
+static BUSY_POLL_STATUS_LOGGED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_os = "linux")]
+fn set_busy_poll(raw_fd: std::os::fd::RawFd, micros: i32) -> std::io::Result<()> {
+    let result = unsafe {
+        libc::setsockopt(
+            raw_fd,
+            libc::SOL_SOCKET,
+            libc::SO_BUSY_POLL,
+            &micros as *const i32 as *const libc::c_void,
+            std::mem::size_of::<i32>() as libc::socklen_t,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
 fn apply_tcp_options(tcp_stream: &TcpStream) -> std::io::Result<()> {
     tcp_stream.set_nodelay(true)?;
+    #[cfg(target_os = "linux")]
+    {
+        let window = busy_poll_read_us();
+        if window > 0 {
+            let engaged = set_busy_poll(
+                std::os::fd::AsRawFd::as_raw_fd(tcp_stream),
+                window,
+            );
+            if !BUSY_POLL_STATUS_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                match engaged {
+                    Ok(()) => tracing::info!(
+                        "SO_BUSY_POLL engaged ({window}us read window); \
+                         requires net.core.busy_read > 0 to take effect"
+                    ),
+                    Err(error) => tracing::info!(
+                        "SO_BUSY_POLL unavailable, using interrupt-driven reads: {error}; \
+                         enable net.core.busy_read/busy_poll sysctls and CAP_NET_ADMIN to engage"
+                    ),
+                }
+            }
+        }
+    }
     let keepalive = socket2::TcpKeepalive::new()
         .with_time(Duration::from_secs(TCP_KEEPALIVE_TIME_SECS))
         .with_interval(Duration::from_secs(TCP_KEEPALIVE_INTERVAL_SECS));

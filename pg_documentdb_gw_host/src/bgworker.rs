@@ -23,6 +23,7 @@ use documentdb_gateway_core::{
     },
     shutdown_controller::SHUTDOWN_CONTROLLER,
     startup::{create_postgres_object, get_service_context},
+    telemetry::{SamplingProbeProvider, TelemetryProvider},
     time::STARTUP_INSTANT,
 };
 use pgrx::{
@@ -239,6 +240,10 @@ pub extern "C-unwind" fn documentdb_gw_worker_main(arg: pg_sys::Datum) {
     // the setup-configuration key / its default (true).
     let enable_pg_protocol = gucs::enable_pg_protocol();
 
+    // Segment-timing probe sampling (`documentdb_gateway.request_probe_sample_every`).
+    // Resolved on the PG thread; `None` keeps the probe disabled (zero overhead).
+    let request_probe_sample_every = gucs::request_probe_sample_every();
+
     let shutdown_token = SHUTDOWN_CONTROLLER.token();
     let worker_name = BackgroundWorker::get_name();
 
@@ -299,6 +304,7 @@ pub extern "C-unwind" fn documentdb_gw_worker_main(arg: pg_sys::Datum) {
             log_filter,
             cpu_affinity_raw,
             enable_pg_protocol,
+            request_probe_sample_every,
         )
         .await
         {
@@ -325,6 +331,7 @@ async fn run_docdb_gateway(
     log_filter: Option<String>,
     cpu_affinity_raw: Option<String>,
     enable_pg_protocol: Option<bool>,
+    request_probe_sample_every: Option<usize>,
 ) -> Result<()> {
     let cfg_file = std::path::PathBuf::from(setup_configuration_file);
 
@@ -452,9 +459,17 @@ async fn run_docdb_gateway(
         AuthenticationManager::new(),
     );
 
+    // Segment-timing probe: installed only when the sampling GUC is set; the
+    // provider spawns its own 30-second summary printer on this runtime.
+    let probe_telemetry: Option<Box<dyn TelemetryProvider>> = request_probe_sample_every
+        .map(|sample_every| {
+            tracing::info!("Request probe enabled: sampling one in {sample_every} requests");
+            Box::new(SamplingProbeProvider::new(sample_every)) as Box<dyn TelemetryProvider>
+        });
+
     run_gateway::<DocumentDBDataClient, _>(
         service_context,
-        None,
+        probe_telemetry,
         DefaultRequestRouter {},
         shutdown_token,
     )
